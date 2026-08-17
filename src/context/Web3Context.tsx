@@ -1,101 +1,218 @@
 import WalletConnectProvider from "@walletconnect/ethereum-provider";
-import React, { createContext, useEffect, useState } from "react";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+} from "react";
 import { BrowserProvider as EthersWeb3 } from "ethers";
 import { ChainData } from "../types/chain";
 
-// Hack to fix build
-const Web3Modal = typeof window !== `undefined` ? require("web3modal") : null;
+type ProviderRequest = {
+  method: string;
+  params?: unknown[];
+};
 
-// Wrapper to continue use of Web3Modal with new WC version
-class WalletConnectWrapper {
-  #provider: WalletConnectProvider | null = null;
-  constructor() {}
+type ProviderListener = (...args: unknown[]) => void;
 
-  async enable() {
-    const provider = await WalletConnectProvider.init({
-      projectId: "d0868226f60fea6aaad64b3f6a3dc3a7",
+interface Eip1193Provider {
+  on(event: string, listener: ProviderListener): void;
+  removeListener?(event: string, listener: ProviderListener): void;
+  request(args: ProviderRequest): Promise<unknown>;
+}
+
+interface Web3ModalOptions {
+  cacheProvider: boolean;
+  providerOptions: Record<
+    string,
+    {
+      package: typeof WalletConnectWrapper;
+      options: Record<string, never>;
+    }
+  >;
+}
+
+interface Web3ModalInstance {
+  connect(): Promise<Eip1193Provider>;
+}
+
+interface Web3ModalModule {
+  default: new (options: Web3ModalOptions) => Web3ModalInstance;
+}
+
+export type AddChainParameters = Pick<
+  ChainData,
+  | "name"
+  | "chainId"
+  | "nativeCurrency"
+  | "rpc"
+  | "explorers"
+  | "infoURL"
+>;
+
+interface Web3ContextValue {
+  web3: Eip1193Provider | null;
+  setWeb3: Dispatch<SetStateAction<Eip1193Provider | null>>;
+  handleConnect: () => Promise<void>;
+  isConnected: boolean;
+  handleAddChain: (chain: AddChainParameters) => Promise<void>;
+  address?: string;
+  connectionError: Error | null;
+}
+
+class WalletConnectWrapper implements Eip1193Provider {
+  #provider: Eip1193Provider | null = null;
+
+  async enable(): Promise<void> {
+    const provider = (await WalletConnectProvider.init({
+      projectId: process.env.GATSBY_WALLETCONNECT_PROJECT_ID ?? "",
       chains: [1],
       showQrModal: true,
       methods: ["wallet_addEthereumChain"],
-    });
+    })) as unknown as Eip1193Provider;
 
     this.#provider = provider;
-
-    await provider.connect();
+    await provider.request({ method: "eth_requestAccounts" });
   }
 
-  on(event: any, listener: any) {
-    this.#provider!.on(event, listener);
+  on(event: string, listener: ProviderListener): void {
+    this.getProvider().on(event, listener);
   }
 
-  async request(args: any) {
-    return this.#provider!.request(args);
+  removeListener(event: string, listener: ProviderListener): void {
+    this.#provider?.removeListener?.(event, listener);
+  }
+
+  request(args: ProviderRequest): Promise<unknown> {
+    return this.getProvider().request(args);
+  }
+
+  private getProvider(): Eip1193Provider {
+    if (!this.#provider) {
+      throw new Error("The WalletConnect provider has not been enabled.");
+    }
+    return this.#provider;
   }
 }
 
-export const Web3Context = createContext({});
+const Web3Modal =
+  typeof window !== "undefined"
+    ? (require("web3modal") as Web3ModalModule)
+    : null;
 
-export const Web3Provider = ({ children }) => {
-  const [web3, setWeb3] = useState<any | undefined>(undefined);
-  const [address, setAddress] = useState(undefined);
+const defaultContextValue: Web3ContextValue = {
+  web3: null,
+  setWeb3: () => undefined,
+  handleConnect: async () => undefined,
+  isConnected: false,
+  handleAddChain: async () => undefined,
+  address: undefined,
+  connectionError: null,
+};
 
-  const providerOptions = {
-    walletconnect: {
-      package: WalletConnectWrapper,
-      options: {
-        infuraId: 'foo' // This doesnt seem to be used
-      }
-    },
-  };
+export const Web3Context = createContext<Web3ContextValue>(defaultContextValue);
 
-  const web3Modal =
-    Web3Modal &&
-    new Web3Modal.default({
-      cacheProvider: true, // optional
-      providerOptions, // required
-    });
+export function useWeb3Context(): Web3ContextValue {
+  return useContext(Web3Context);
+}
 
-  const handleConnect = () => {
-    web3Modal.connect().then(setWeb3);
-  };
+export const Web3Provider = ({ children }: { children: ReactNode }) => {
+  const [web3, setWeb3] = useState<Eip1193Provider | null>(null);
+  const [address, setAddress] = useState<string | undefined>(undefined);
+  const [connectionError, setConnectionError] = useState<Error | null>(null);
+  const providerOptions = useMemo(() => {
+    if (!process.env.GATSBY_WALLETCONNECT_PROJECT_ID) return null;
 
-  const isConnected = web3 !== undefined;
-  const provider = isConnected && new EthersWeb3(web3, "any");
-
-  const handleAddChain = (chain: ChainData) => {
-    if (!provider) {
-      return;
-    }
-    const { nativeCurrency, explorers } = chain;
-    const blockExplorerUrls =
-      explorers && explorers.length > 0 ? explorers.map((e) => e.url) : null;
-    provider.send("wallet_addEthereumChain", [
-      {
-        chainId: `0x${chain.chainId.toString(16)}`,
-        chainName: chain.name,
-        nativeCurrency,
-        rpcUrls: chain.rpc,
-        blockExplorerUrls,
+    return {
+      walletconnect: {
+        package: WalletConnectWrapper,
+        options: {},
       },
-    ]);
-  };
+    } satisfies Web3ModalOptions["providerOptions"];
+  }, []);
+  const web3Modal = useMemo(() => {
+    if (!Web3Modal || !providerOptions) return null;
+    return new Web3Modal.default({
+      cacheProvider: true,
+      providerOptions,
+    });
+  }, [providerOptions]);
+  const ethersProvider = useMemo(
+    () => (web3 ? new EthersWeb3(web3, "any") : null),
+    [web3],
+  );
 
-  const updateInfo = () => {
-    if (!provider) {
+  const handleConnect = useCallback(async () => {
+    setConnectionError(null);
+    if (!web3Modal) {
+      const error = new Error(
+        "GATSBY_WALLETCONNECT_PROJECT_ID is not configured.",
+      );
+      setConnectionError(error);
       return;
     }
-    provider
-      .getSigner()
-      .then((signer) => signer.getAddress().then((res) => setAddress(res)));
-  };
+
+    try {
+      setWeb3(await web3Modal.connect());
+    } catch (cause) {
+      const error = cause instanceof Error ? cause : new Error(String(cause));
+      setConnectionError(error);
+    }
+  }, [web3Modal]);
+
+  const handleAddChain = useCallback(
+    async (chain: AddChainParameters) => {
+      if (!ethersProvider) return;
+
+      const blockExplorerUrls = chain.explorers
+        ?.map((explorer) => explorer.url)
+        .filter(Boolean);
+      await ethersProvider.send("wallet_addEthereumChain", [
+        {
+          chainId: `0x${chain.chainId.toString(16)}`,
+          chainName: chain.name,
+          nativeCurrency: chain.nativeCurrency,
+          rpcUrls: chain.rpc,
+          ...(blockExplorerUrls?.length
+            ? { blockExplorerUrls }
+            : chain.infoURL
+              ? { blockExplorerUrls: [chain.infoURL] }
+              : {}),
+        },
+      ]);
+    },
+    [ethersProvider],
+  );
 
   useEffect(() => {
-    if (web3) {
-      updateInfo();
-      web3.on("accountsChanged", updateInfo);
-      web3.on("chainChanged", updateInfo);
-    }
-  }, [web3]);
+    if (!web3 || !ethersProvider) return;
+
+    const updateInfo = async () => {
+      try {
+        const signer = await ethersProvider.getSigner();
+        setAddress(await signer.getAddress());
+      } catch {
+        setAddress(undefined);
+      }
+    };
+    const handleProviderChange: ProviderListener = () => {
+      void updateInfo();
+    };
+
+    web3.on("accountsChanged", handleProviderChange);
+    web3.on("chainChanged", handleProviderChange);
+    void updateInfo();
+
+    return () => {
+      web3.removeListener?.("accountsChanged", handleProviderChange);
+      web3.removeListener?.("chainChanged", handleProviderChange);
+    };
+  }, [ethersProvider, web3]);
 
   return (
     <Web3Context.Provider
@@ -103,9 +220,10 @@ export const Web3Provider = ({ children }) => {
         web3,
         setWeb3,
         handleConnect,
-        isConnected,
+        isConnected: web3 !== null,
         handleAddChain,
         address,
+        connectionError,
       }}
     >
       {children}
